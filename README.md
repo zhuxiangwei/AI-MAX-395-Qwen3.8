@@ -1,15 +1,15 @@
 # AI-MAX-395-Qwen3.8 — Qwen3.8 本地推理部署工程
 
-AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.8 双后端推理底座**：
+AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.8 双后端推理底座**（Flash-Next 后端已于 2026-11-24 删除，长上下文改由 Hy4-Flash 承担，见姊妹仓库 [AI-MAX-395-Hy4-flash](https://github.com/zhuxiangwei/AI-MAX-395-Hy4-flash)）：
 
 | 后端 | 引擎 | 模型 | 端口 |
 |------|------|------|------|
-| **Flash-Next Q6**（cache-first MoE） | Strata v0.2.11（ROCm 7.14.1 本地编译） | Qwen3.8-Flash-Next-UD-Q6_K_XL（169.2 GB） | 8080 |
-| **Qwen3.8-27B Q8**（Dense VLM） | llama.cpp v0.9.0（HIP/gfx1151） | Qwen3.8-27B-UD-Q8_K_XL（30 GB）+ MTPQ4 草稿 | 8080 |
+| **Flash-Next Q6**（cache-first MoE，**2026-11-24 已删**） | Strata v0.2.11（ROCm 7.14.1 本地编译） | Qwen3.8-Flash-Next-UD-Q6_K_XL（169.2 GB） | 8080 |
+| **Qwen3.8-27B Q8**（Dense VLM） | llama.cpp v1.0.0（HIP/gfx1151） | Qwen3.8-27B-UD-Q8_K_XL（30 GB）+ MTPQ4 草稿 | 8080 |
 
 仓库内容：**推理服务（systemd unit + 启动器 + 配置）、模型部署要点、实测性能基线**。视频生成线（MiniMax H3 / FastH3）见姊妹仓库 [AI-MAX-395-MiniMax-H3](https://github.com/zhuxiangwei/AI-MAX-395-MiniMax-H3)。
 
-> 已脱敏的公开副本：密钥为占位符，路径为示例。两后端与视频线共用统一内存/GTT，**互斥**，同一时刻只跑一个；统一内存下切换需重启整机才能彻底归还 GTT（实测切换前 GTT 48.5 GiB / 可用 20.4 GiB，重启后 GTT 1.3 GiB / 可用 121.3 GiB）。
+> 已脱敏的公开副本：密钥为占位符，路径为示例。各后端与视频线共用统一内存/GTT，**互斥**，同一时刻只跑一个；统一内存下切换需重启整机才能彻底归还 GTT（实测切换前 GTT 48.5 GiB / 可用 20.4 GiB，重启后 GTT 1.3 GiB / 可用 121.3 GiB）。
 
 **占位符约定**：
 
@@ -28,11 +28,11 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
   `amd_iommu=off amdgpu.gttsize=126976 processor.max_cstate=1 ttm.pages_limit=32505856 ttm.page_pool_size=32505856 amdgpu.no_system_mem_limit=1`
 - **ROCm 7.14.1**（`/opt/rocm/core-7.14`）
 
-⚠️ **`ttm.pages_limit` 必须与 `amdgpu.gttsize` 对齐**（页数 = GiB × 262144）：对齐前 pages_limit=112G 曾卡住 gttsize 的 8 GiB——对齐后 Q6 才能落位。
+⚠️ **`ttm.pages_limit` 必须与 `amdgpu.gttsize` 对齐**（页数 = GiB × 262144）：对齐前 pages_limit=112G 曾卡住 gttsize 的 8 GiB——对齐后 27B 才能落位。
 
 ---
 
-## 2. 后端一：Flash-Next Q6 · Strata（cache-first）
+## 2. 后端一（2026-11-24 已退役）：Flash-Next Q6 · Strata（cache-first）
 
 ### 2.1 部署终态
 
@@ -94,7 +94,7 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
 | 项 | 值 |
 |---|---|
 | 模型 | `Qwen3.8-27B-UD-Q8_K_XL`（30 G）Dense 27B，原生 VLM + Thinking |
-| 引擎 | llama.cpp **v0.9.0**（`build-hip714-v0.9.0`）+ ROCm 7.14.1 |
+| 引擎 | llama.cpp **v1.0.0**（`build-hip714-v1.0.0`）+ ROCm 7.14.1 |
 | 服务 | `llama-router.service` → `llama-router.sh`（router :8080，`--models-max 1`），模型参数在 `router-preset.ini` |
 | MTPQ4 sidecar | `spec-draft-model = draft/mtp-Qwen3.8-27B-Q4_0.gguf`（1.3 G）+ `--spec-draft-n-max 3 --spec-draft-ngl 99` |
 | KV | fp16 · `--cache-ram 49152`（48 GiB **主存 prompt cache**：整段会话可 park/restore，这是 27B 不怕被抢 arena 的原因）· `kv-unified=1` · `flash-attn=auto` |
@@ -102,9 +102,9 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
 | 思考 | reasoning on / effort **xhigh** · `chat-template-kwargs {"preserve_thinking":true}` |
 | 目录 | 主模型 `model/`、mmproj `mmproj/`（**必需资产**）、draft `draft/`——`models-dir` 里任何额外 GGUF 都会被注册成独立模型 |
 
-> ⚠️ v0.9.0 把 server 主体拆到 `bin/libllama-server-impl.so`，`llama-server` 仅约 17 KB，`LD_LIBRARY_PATH` **必须包含 `bin/`**（脚本已带）。
+> ⚠️ v1.0.0 把 server 主体拆到 `bin/libllama-server-impl.so`，`llama-server` 仅约 17 KB，`LD_LIBRARY_PATH` **必须包含 `bin/`**（脚本已带）。
 >
-> 📝 v0.9.0 的 `MTMD_VIDEO` 默认启用（`--video-fps`），视频输入（抽帧喂 mmproj）依赖 PATH 中的 ffmpeg；文本/图片推理不依赖。
+> 📝 v1.0.0 的 `MTMD_VIDEO` 默认启用（`--video-fps`），视频输入（抽帧喂 mmproj）依赖 PATH 中的 ffmpeg；文本/图片推理不依赖。
 
 ### 3.2 实测性能（256K 等宽 8 档，1614 任务生产负载，含 MTPQ4 sidecar）
 
@@ -119,7 +119,7 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
 | 192-224k | 250 | 103.4 | 11.64 | 0.732 |
 | 224-256k | 34 | 98.4 | 10.02 | 0.648 |
 
-**总量**：1614 任务 · ctx 中位 **127,772** · prefill 中位 **166.4** t/s · **TG 中位 13.63** t/s · MTP 接受 **0.719**。TG 随 ctx 衰减 **−36%**（稠密物理极限）。
+**总量**：1614 任务 · ctx 中位 **127,772** · prefill 中位 **166.4** t/s · **TG 中位 13.63** t/s · MTP 接受 **0.719**；**v1.0.0 生产复核（11-25~12-02，2,376 任务）TG 中位 13.2 ≈ 基线**，PP 因增量中位仅 1.2k token 不可直接比。TG 随 ctx 衰减 **−36%**（稠密物理极限）。
 
 ### 3.3 MTPQ4 sidecar 优势
 
@@ -163,12 +163,11 @@ MTPQ4 草稿（Q4_0 量化的独立草稿文件，全量上 GPU）较内置 MTP�
 | 模型 | 官方思考模式采样 |
 |------|------------------|
 | Qwen3.8-27B | `temp=1.0 / top_p=0.95 / top_k=20 / min_p=0 / pp=0.0` |
-| Flash-Next | 同家族配方 |
 
 - `reasoning = on` 注入 `enable_thinking`；`reasoning_effort` 仅 Qwen3.8 模板原生支持（xhigh/medium/low，默认 xhigh）；Strata 侧把 `none` 映射为 `enable_thinking=false`。
 - ⚠️ **preserve 变量名陷阱**：llama.cpp 的 `--reasoning-preserve` 注入 `preserve_reasoning`，但 Qwen 模板读 **`preserve_thinking`** → 必须用 `--chat-template-kwargs {"preserve_thinking": true}`。
 - **别关 `preserve_thinking`**：关掉会让 xhigh 退化成 medium 的表现且更费 token，同时破坏前缀缓存。切 effort 会改 system prompt 开头 → 整条 prefix cache 失效。27B 主力编程任务维持 `xhigh`。
-- **模型命名：无别名，传全名**。`router-preset.ini` 不配 `alias`，`/v1/models` 返回的 `id` = preset 段名。Strata 不校验模型名（任意字符串接受）；llama.cpp 侧严格校验。
+- **模型命名：无别名，传全名**。`router-preset.ini` 不配 `alias`，`/v1/models` 返回的 `id` = preset 段名。llama.cpp 侧严格校验模型名。
 
 ---
 
@@ -183,18 +182,18 @@ Vulkan vs ROCm 对比（27B Dense 长上下文）：192K 总耗时 Vulkan 116 �
 ```bash
 cd ~/llama.cpp
 git -c http.version=HTTP/1.1 pull --ff-only --depth=1
-git -c http.version=HTTP/1.1 fetch --depth=1 origin tag v0.9.0
-git checkout --detach v0.9.0
+git -c http.version=HTTP/1.1 fetch --depth=1 origin tag v1.0.0
+git checkout --detach v1.0.0
 
 export ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm
-cmake -B build-hip714-v0.9.0 -G Ninja \
+cmake -B build-hip714-v1.0.0 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON \
   -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_RPC=OFF \
   -DGPU_TARGETS=gfx1151 \
   -DGGML_HIP_GRAPHS=ON -DGGML_HIP_MMQ_MFMA=ON -DGGML_HIP_NO_VMM=ON \
   -DGGML_HIP_RCCL=OFF -DGGML_HIP_EXPORT_METRICS=OFF \
   -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_IS_DEV=OFF
-cmake --build build-hip714-v0.9.0 -j16
+cmake --build build-hip714-v1.0.0 -j16
 ```
 
 - ⚠️ **不要**下载 tarball 覆盖工作区再造本地 commit：commit sha 会与官方分叉并嵌进版本串。切换源码后**必须重新 cmake configure** 再增量编译。
@@ -229,4 +228,4 @@ curl -s http://127.0.0.1:8080/v1/models    # 401 = 活着
 
 ---
 
-*硬件：AMD Ryzen AI Max+ 395 · 128 GB 统一内存（GTT 124G）· ROCm 7.14.1 · Strata v0.2.11 + Flash-Next UD-Q6_K_XL / llama.cpp v0.9.0 + Qwen3.8-27B UD-Q8_K_XL*
+*硬件：AMD Ryzen AI Max+ 395 · 128 GB 统一内存（GTT 124G）· ROCm 7.14.1 · strata-hy4 0.1.67 + Hy4-Flash SQ-128（320k）/ llama.cpp v1.0.0 + Qwen3.8-27B UD-Q8_K_XL*
