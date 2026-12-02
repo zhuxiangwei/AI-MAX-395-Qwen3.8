@@ -135,7 +135,7 @@ MTPQ4 草稿（Q4_0 量化的独立草稿文件，全量上 GPU）较内置 MTP�
 
 ---
 
-## 4. 后端对比（同口径 8 档实测）
+## 4. 后端对比（历史：Q6 已删，同口径 8 档实测）
 
 > 口径完全对齐（n_gen ≥ 100；PP 仅增量 ≥ 500 token）。27B 侧为 sidecar 优化后的生产数据；Q6 侧含 MTP。
 
@@ -202,7 +202,7 @@ cmake --build build-hip714-v1.0.0 -j16
 - 以最新 release tag 为准，不追 main；编到版本化目录名；改 preset 前先看 release notes（v0.4.1 曾把 `mlock=1` 改成 `load-mode` 导致重启循环）。
 - 运行时 env：`ROCBLAS_USE_HIPBLASLT=1`，`LD_LIBRARY_PATH` 含 `/opt/rocm/core-7.14/lib` 与构建 `bin/` 目录（启动脚本已带）。
 
-### 6.2 Strata
+### 6.2 Strata（已退役）
 
 官方无 Linux halo 预编译包：checkout 对应 tag 源码，本机 HIP/gfx1151 编译（`build-halo`），ggml 固定提交；升级后冒烟看 `hipBLASLt tuning enabled`、驻留 GiB、出 token。hipBLASLt tuning 表缓存于 `tools/hip/gfx1151-hipblaslt-*.txt`（配置里 `STRATA_HIPBLASLT_TUNING` 指向它）。
 
