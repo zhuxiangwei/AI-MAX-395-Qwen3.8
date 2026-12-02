@@ -1,10 +1,9 @@
 # AI-MAX-395-Qwen3.8 — Qwen3.8 本地推理部署工程
 
-AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.8 双后端推理底座**（Flash-Next 后端已于 2026-11-24 删除，长上下文改由 Hy4-Flash 承担，见姊妹仓库 [AI-MAX-395-Hy4-flash](https://github.com/zhuxiangwei/AI-MAX-395-Hy4-flash)）：
+AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.8-27B 推理底座**（长上下文后端是 Hy4-Flash SQ-128，见姊妹仓库 [AI-MAX-395-Hy4-flash](https://github.com/zhuxiangwei/AI-MAX-395-Hy4-flash)）：
 
 | 后端 | 引擎 | 模型 | 端口 |
 |------|------|------|------|
-| **Flash-Next Q6**（cache-first MoE，**2026-11-24 已删**） | Strata v0.2.11（ROCm 7.14.1 本地编译） | Qwen3.8-Flash-Next-UD-Q6_K_XL（169.2 GB） | 8080 |
 | **Qwen3.8-27B Q8**（Dense VLM） | llama.cpp v1.0.0（HIP/gfx1151） | Qwen3.8-27B-UD-Q8_K_XL（30 GB）+ MTPQ4 草稿 | 8080 |
 
 仓库内容：**推理服务（systemd unit + 启动器 + 配置）、模型部署要点、实测性能基线**。视频生成线（MiniMax H3 / FastH3）见姊妹仓库 [AI-MAX-395-MiniMax-H3](https://github.com/zhuxiangwei/AI-MAX-395-MiniMax-H3)。
@@ -32,64 +31,9 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
 
 ---
 
-## 2. 后端一（2026-11-24 已退役）：Flash-Next Q6 · Strata（cache-first）
+## 2. Qwen3.8-27B Q8 · llama.cpp
 
 ### 2.1 部署终态
-
-| 项 | 值 |
-|---|---|
-| 模型 | **Qwen3.8-Flash-Next**（125B 参数，另含 51B n-gram 嵌入 + 4B MTP 头 → 总存量 1800 亿；每 token 激活 60 亿；512 专家/48 层/262K 原生上下文）· **UD-Q6_K_XL**（6 分片 169.2 GB） |
-| 版本 | Strata **v0.2.11 / engine 0.1.57**（源码 tag 本地 HIP/gfx1151 编译；官方无 Linux halo 预编译包） |
-| 服务 | `strata.service` → `run-unsloth-ud-q6_k_xl.sh` → `strata-unsloth-ud-q6_k_xl.json` |
-| 配置要点 | `--kv fp16`（原则不量化）· `--max-context 262144`（原则不缩减）· `--expert-cache 13000`（引擎扩 **15256 槽 / 63.23 GiB**，覆盖 62% 专家）· `--resident-budget-gib 43`（实锁 **35.0–35.4 GiB**，引擎按可用内存钳制，启动后运行中恒定）· `--mmap-experts`（冷尾 SSD 流式）· `--mtp mtp/rt`（**Q2_0 专家码 rt，唯一可用档**；官方 Q4_K_M/Q8_0/BF16 MTP 包因张量命名与块格式不匹配无法建 rt）+ `--spec 4 --spec-min-p 0.5` · `--vision` · `--ple-io direct`（PLE 表 54.4 GB 留 SSD）· `--expert-profile learned.bin` |
-| 钉页 env | `HSA_USERPTR_FOR_PAGED_MEM=0`（禁内核回收映射页，防 verify 卡死） |
-| 内存终态 | cache 63.2 + 驻留 35 + KV cells 3 + KV pinned 6 + vision/MTP/embd 3.1 + OS 5 ≈ **贴边稳定**（MemAvailable 0.4 GiB 零漂移，swap 吸收溢出） |
-| 三层覆盖 | GPU cache 62% + RAM 驻留（画像排序的热尾）→ **~89% 专家零文件读取** |
-
-**三层设计**：GPU cache（15256 热槽，画像预热，覆盖 62%）→ RAM 驻留（35 GiB 页锁定，CPU 池直算，覆盖至 ~89%）→ mmap/SSD（冷尾按需）。页锁定层内核不可驱逐 → 无主缺页风暴、无 verify 卡死。
-
-> ⚠️ 上表内存是"启动初始终态"，不是运行中快照。运行中 MemAvailable 会被压到 0.6 GiB 量级（实测 0.62 GiB、swap 用 2.86 GiB、cgroup current 40.1 / peak 42.6 GiB），属正常。
-
-> ❌ **不要加大 `--resident-budget-gib`**：43 的预算启动时就被钳制到实锁 35.42 GiB；decode 专家缓存命中已 98.1%，边际收益 <2%，而 MemAvailable 贴底、swap 已用，再锁只能从 swap 和 KV 页里挤，风险远大于收益。
-
-### 2.2 实测性能（生产基线 757 请求 + 复核 533 请求）
-
-口径：TG/PP 取逐任务中位（n_gen ≥ 100；PP 仅统计增量 ≥ 500 token 的真实 prefill）。会话最长 **230,064 tokens**。**10 小时 44 分连续运行零重启**，生成 512,005 tokens / 4.2 小时，MemAvailable 0.4 GiB 贴边稳定。
-
-| ctx 段 | n | prefill 中位 | TG 中位 | MTP 接受 |
-|---|---:|---:|---:|---:|
-| 0-32k | 31 | 398.6 | 35.00 | 0.614 |
-| 32-64k | 59 | 237.3 | 37.50 | 0.748 |
-| 64-96k | 63 | 206.1 | 34.10 | 0.696 |
-| 96-128k | 131 | 126.8 | 35.40 | 0.733 |
-| 128-160k | 163 | 128.9 | 36.20 | 0.760 |
-| 160-192k | 181 | 111.3 | 35.70 | 0.728 |
-| 192-224k | 114 | 132.5 | 33.40 | 0.707 |
-| 224-262k | 15 | 103.2 | 32.90 | 0.699 |
-
-**总量**：757 任务（700 有效）· ctx 中位 **150,020** · prefill 中位 **163.6** t/s · **TG 中位 34.90** t/s（最好 54.7 / 最差 23.8）· MTP 接受中位 **0.727**。
-
-**复核（533 请求）**：TG 中位 **36.90**（+5.7%）、P10/P90 = 32.30/44.90、冷读 PP 中位 484.1（≥20k 新读）、MTP 接受 0.693、decode 缓存命中 95.6%、KV 复用率 86.5%；TG 分档衰减 **−4.2%**（38.40 → 35.80）。日志零 Traceback / ERROR / OOM。
-
-**成本几乎全在冷读**：16.5% 的请求吃掉 93.4% 的 prefill 读入；KV 复用率 86.5%，剩下全量重读单次 20 万 token 要 450–486 s。优化杠杆只有「别让前缀缓存失效」。
-
-### 2.3 关键约束与已知坑
-
-- ⚠️ **fp16 KV 与 262K 上下文是原则**：此前 Q6 的 3-17 分钟死亡循环 = 全量专家映射（106G）+ 裸 cache 双份占物理的超卖；终态靠 cache/驻留重分配 + 页锁定解决。
-- ⚠️ **`--mtp` 接 mtp/rt 目录路径**（隐藏参数），裸 `--mtp` 会吞下一个参数。
-- ⚠️ **MemAvailable 贴底（0.4 GiB）是设计终态**：勿在此状态再开其他吃内存进程（OOM killer 会挑最大的进程——就是引擎）。
-- ⚠️ **不要在 prefill 中途 kill 服务**：GPU/KFD 状态搞脏后只能重启机器。
-- ⚠️ **长任务突然变慢的主因是会话缓存没开**：启动即打 `conversation cache off: not enough free RAM to park conversations`。没有第二层存储时 arena 只装一条分支，**任何穿插进来的请求都会把主会话顶掉**，下一轮从 token 0 重读：160k 上下文实测 read 中位 **355 s**。穿插小请求时全冷率 76–100%，侧边调用（标题、补全建议等）要关掉或错开。
-- ⚠️ **`reasoning_effort` 是注入 prompt 的一句话，不是采样参数**：`high` ≡ `xhigh`，`medium` = 无注入（模型原生行为）。本部署常态为 **`medium`** + `env_to_user: true`（把客户端 `<env>` 块从 system 开头挪到首条 user message，稳定前缀缓存）。
-- ⚠️ 别把 `fit_max_tokens` / `answer_room` 当质量主因：实测主任务思考量 p99 仅 5442 tokens，这两条链路从未碰到过思考。真正控思考长度的是 `reasoning_budget_tokens`（32768）。
-- 观测：`STRATA_REQUEST_LINES=1` 让引擎逐请求打 `prompt N tokens = R reused + K read`。
-- ⚠️ **strata 只绑 `127.0.0.1:8080`**；`args_written[]` 是启动参数快照，判生效路径看 `args[]` 或 `/proc/<pid>/cmdline`。
-
----
-
-## 3. 后端二：Qwen3.8-27B Q8 · llama.cpp
-
-### 3.1 部署终态
 
 | 项 | 值 |
 |---|---|
@@ -106,59 +50,22 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
 >
 > 📝 v1.0.0 的 `MTMD_VIDEO` 默认启用（`--video-fps`），视频输入（抽帧喂 mmproj）依赖 PATH 中的 ffmpeg；文本/图片推理不依赖。
 
-### 3.2 实测性能（256K 等宽 8 档，1614 任务生产负载，含 MTPQ4 sidecar）
+### 2.2 实测性能（8 天生产，2,376 任务，含 MTPQ4 sidecar）
 
 | ctx 段 | n | prefill 中位 | TG 中位 | MTP 接受 |
 |---|---:|---:|---:|---:|
-| 0-32k | 63 | 279.0 | 15.58 | 0.642 |
-| 32-64k | 199 | 232.1 | 14.77 | 0.638 |
-| 64-96k | 284 | 186.6 | 15.23 | 0.746 |
-| 96-128k | 264 | 152.9 | 14.74 | 0.789 |
-| 128-160k | 248 | 132.5 | 13.21 | 0.741 |
-| 160-192k | 272 | 116.6 | 11.99 | 0.704 |
-| 192-224k | 250 | 103.4 | 11.64 | 0.732 |
-| 224-256k | 34 | 98.4 | 10.02 | 0.648 |
+| 0-32k | 100 | 293.9 | 16.60 | 0.64 |
+| 32-64k | 461 | 226.7 | 15.74 | 0.65 |
+| 64-96k | 466 | 175.8 | 14.46 | 0.63 |
+| 96-128k | 482 | 144.7 | 13.77 | 0.65 |
+| 128-160k | 526 | 122.7 | 12.80 | 0.65 |
+| 160-192k | 543 | 106.4 | 11.89 | 0.67 |
+| 192-224k | 480 | 93.4 | 11.34 | 0.65 |
+| 224-262k | 27 | 89.7 | 10.49 | 0.61 |
 
-**总量**：1614 任务 · ctx 中位 **127,772** · prefill 中位 **166.4** t/s · **TG 中位 13.63** t/s · MTP 接受 **0.719**；**v1.0.0 生产复核（11-25~12-02，2,376 任务）TG 中位 13.2 ≈ 基线**，PP 因增量中位仅 1.2k token 不可直接比。TG 随 ctx 衰减 **−36%**（稠密物理极限）。
+**总量**：2,376 任务 · ctx 中位 **134,916** / 峰值 235,939 · prefill 中位 **139.3** t/s（增量中位仅 1.2k token，固定开销占比高）· **TG 中位 13.23** t/s · MTP 接受 **0.65**。TG 随 ctx 衰减 **−37%**（16.60→10.49，稠密物理极限）。
 
-### 3.3 MTPQ4 sidecar 优势
-
-MTPQ4 草稿（Q4_0 量化的独立草稿文件，全量上 GPU）较内置 MTP：**TG +8.4%~+43.4%**（32-96k 最大）、命中率 0.62~0.67 → 0.80。它是 24 格草稿方案矩阵中**唯一全档非负**的方案。机制教训：**草稿开销随 ctx 线性增长、收益不随 ctx 增长**，凡评估草稿方案必须按 ctx 分档测。
-
-### 3.4 已验证的否决项（勿重试）
-
-- 主模型 KV 量化 `--cache-type-k/v q8_0`：**−4.81%**（短 ctx dequant 开销 > 带宽节省）。
-- `--spec-draft-p-min 0.75`：接受率 +44% 是分母缩小假象，吞吐 **−10.7%**。
-- ngram 兜底：均值 +6% 全靠单极值，中位 −0.5% ⇒ 非无条件正收益。
-- ROCm 10.0/10.1：中小 ctx +8~13% 但 **>96k 退化 −6~14%** ⇒ 维持 7.14.1。
-- MTP `n-max 4→3`：160k+ **+46.6%**。
-
----
-
-## 4. 后端对比（历史：Q6 已删，同口径 8 档实测）
-
-> 口径完全对齐（n_gen ≥ 100；PP 仅增量 ≥ 500 token）。27B 侧为 sidecar 优化后的生产数据；Q6 侧含 MTP。
-
-| ctx 段 | Q6 TG | 27B TG | **TG 倍数** | Q6 prefill | 27B prefill | **PP 倍数** |
-|---|---:|---:|---:|---:|---:|---:|
-| 0-32k | 35.00 | 15.58 | **2.25×** | 398.6 | 279.0 | 1.43× |
-| 32-64k | 37.50 | 14.77 | **2.54×** | 237.3 | 232.1 | 1.02× |
-| 64-96k | 34.10 | 15.23 | **2.24×** | 206.1 | 186.6 | 1.10× |
-| 96-128k | 35.40 | 14.74 | **2.40×** | 126.8 | 152.9 | 0.83× |
-| 128-160k | 36.20 | 13.21 | **2.74×** | 128.9 | 132.5 | 0.97× |
-| 160-192k | 35.70 | 11.99 | **2.98×** | 111.3 | 116.6 | 0.95× |
-| 192-224k | 33.40 | 11.64 | **2.87×** | 132.5 | 103.4 | 1.28× |
-| 224-256k | 32.90 | 10.02 | **3.28×** | 103.2 | 98.4 | 1.05× |
-
-**读法**：
-1. **全档 2.24-3.28 倍**，且 27B 侧已是 sidecar 优化后的最有利口径。
-2. **平坦度是本质优势**：27B TG 随 ctx 衰减 −36%；Q6 仅 −6%——cache-first 三层分层把 MoE 的上下文衰减几乎压平，上下文越深倍数越大。
-3. **PP 持平**：总量 0.98×，浅层 Q6 反快 1.43×。
-4. 512K tokens / 230K 深度 / 10 小时 44 分连续真实 agentic 负载：**零重启、零死亡、零 verify 超时**。
-
----
-
-## 5. 采样与思考模式（模型配置）
+## 3. 采样与思考模式（模型配置）
 
 | 模型 | 官方思考模式采样 |
 |------|------------------|
@@ -171,9 +78,9 @@ MTPQ4 草稿（Q4_0 量化的独立草稿文件，全量上 GPU）较内置 MTP�
 
 ---
 
-## 6. 引擎构建（ROCm / gfx1151）
+## 4. 引擎构建（ROCm / gfx1151）
 
-### 6.1 llama.cpp
+### 4.1 llama.cpp
 
 Vulkan vs ROCm 对比（27B Dense 长上下文）：192K 总耗时 Vulkan 116 分钟 vs **ROCm 28 分钟（4.1×）**，短上下文 prefill ROCm 快 1.2-1.8× ⇒ 只维护 HIP 构建。
 
@@ -202,30 +109,23 @@ cmake --build build-hip714-v1.0.0 -j16
 - 以最新 release tag 为准，不追 main；编到版本化目录名；改 preset 前先看 release notes（v0.4.1 曾把 `mlock=1` 改成 `load-mode` 导致重启循环）。
 - 运行时 env：`ROCBLAS_USE_HIPBLASLT=1`，`LD_LIBRARY_PATH` 含 `/opt/rocm/core-7.14/lib` 与构建 `bin/` 目录（启动脚本已带）。
 
-### 6.2 Strata（已退役）
-
-官方无 Linux halo 预编译包：checkout 对应 tag 源码，本机 HIP/gfx1151 编译（`build-halo`），ggml 固定提交；升级后冒烟看 `hipBLASLt tuning enabled`、驻留 GiB、出 token。hipBLASLt tuning 表缓存于 `tools/hip/gfx1151-hipblaslt-*.txt`（配置里 `STRATA_HIPBLASLT_TUNING` 指向它）。
-
----
-
-## 7. 服务安装与文件清单
+## 5. 服务安装与文件清单
 
 unit 为 **user** 级（装到 `~/.config/systemd/user/`），脚本装到 `~/scripts/`：
 
 | 文件 | 部署位置 | 用途 |
 |------|---------|------|
-| `strata.service` / `run-unsloth-ud-q6_k_xl.sh` / `strata-unsloth-ud-q6_k_xl.json` | `~/.config/systemd/user/` / `~/Strata/` | Flash-Next Q6 后端 |
 | `llama-router.service` / `llama-router.sh` / `router-preset.ini` | `~/.config/systemd/user/` / `~/scripts/` / 模型目录 | 27B Q8 后端 |
-| `rocm-wait-devices.sh` | `~/scripts/` | 两服务共用 ExecStartPre：开机后 `/dev/kfd`、`/dev/dri/renderD*` 由 udev 延迟数秒创建，user 级 systemd 不支持 device unit，显式轮询兜底 |
+| `rocm-wait-devices.sh` | `~/scripts/` | 服务 ExecStartPre：开机后 `/dev/kfd`、`/dev/dri/renderD*` 由 udev 延迟数秒创建，user 级 systemd 不支持 device unit，显式轮询兜底 |
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user start strata.service      # 或 llama-router.service（二选一）
+systemctl --user start llama-router.service
 curl -s http://127.0.0.1:8080/v1/models    # 401 = 活着
 ```
 
-模型权重不入库（体积原因）：Flash-Next UD-Q6_K_XL 与 27B UD-Q8_K_XL 从 ModelScope / hf-mirror.com 获取；27B 另需 mmproj（F16）与 MTP Q4_0 草稿文件；Flash-Next 另需 mmproj（BF16）与 MTP rt（Q2_0）包。
+模型权重不入库（体积原因）：27B UD-Q8_K_XL 从 ModelScope / hf-mirror.com 获取，另需 mmproj（F16）与 MTP Q4_0 草稿文件。
 
 ---
 
-*硬件：AMD Ryzen AI Max+ 395 · 128 GB 统一内存（GTT 124G）· ROCm 7.14.1 · strata-hy4 0.1.67 + Hy4-Flash SQ-128（320k）/ llama.cpp v1.0.0 + Qwen3.8-27B UD-Q8_K_XL*
+*硬件：AMD Ryzen AI Max+ 395 · 128 GB 统一内存（GTT 124G）· ROCm 7.14.1 · llama.cpp v1.0.0 + Qwen3.8-27B UD-Q8_K_XL*
