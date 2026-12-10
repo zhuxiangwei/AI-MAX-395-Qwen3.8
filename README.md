@@ -4,8 +4,8 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
 
 | 后端 | 引擎 | 模型 | 端口 |
 |------|------|------|------|
-| **Qwen3.8-27B Q8**（Dense VLM） | llama.cpp v1.1.1（`build-hip714-v1.1.1`，HIP/gfx1151） | Qwen3.8-27B-UD-Q8_K_XL（30 GB）+ MTP Q4 sidecar + mmproj F16 | 8080 |
-| **Qwen4-35B-A3B Q8**（MoE，同引擎） | llama.cpp v1.1.1 | Qwen4-35B-A3B-UD-Q8_K_XL（双分片）+ 内置 MTP + mmproj F16 | 8080 |
+| **Qwen3.8-27B Q8**（Dense VLM） | llama.cpp v1.1.1（`build-hip714-v1.1.1`，HIP/gfx1151） | Qwen3.8-27B-UD-Q8_K_XL（30 GB）+ MTP Q4 sidecar + mmproj BF16（889 M） | 8080 |
+| **Qwen4-35B-A3B BF16**（MoE，同引擎） | llama.cpp v1.1.1 | Qwen4-35B-A3B-BF16（三分片）+ 独立 MTP + mmproj BF16 | 8080 |
 
 仓库内容：**推理服务（systemd unit + 启动器 + 配置）、模型部署要点、实测性能基线**。视频生成线（MiniMax H3 / FastH3）见姊妹仓库 [AI-MAX-395-MiniMax-H3](https://github.com/zhuxiangwei/AI-MAX-395-MiniMax-H3)。
 
@@ -46,7 +46,7 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
 | KV cache | `cache-ram = 0` + `cache-idle-slots = 0` + `kv-unified = 0` + `slot-prompt-similarity 0.8` + `parallel 1` + `flash-attn = auto`。**会话内前缀复用走 slot 内 KV，不依赖 cache-ram** |
 | 采样 | temp 1.0 / top_p 0.95 / top_k 20 / min_p 0 / presence-penalty 0.0（官方推荐值） |
 | 思考 | reasoning on / effort **xhigh** · `chat-template-kwargs {"preserve_thinking":true}` |
-| 视觉 | ✅ 图片 + 视频；`mmproj-Qwen3.8-27B-F16.gguf`（885 M，来自 `unsloth/Qwen3.8-27B-GGUF`），preset 显式 `mmproj` 行 |
+| 视觉 | ✅ 图片 + 视频；`mmproj-Qwen3.8-27B-BF16.gguf`（889 M，来自 `unsloth/Qwen3.8-27B-GGUF`），preset 显式 `mmproj` 行 |
 | 目录 | `~/models/` 下**按引擎分目录**：GGUF 全平铺在 `~/models/llamacpp/`（主权重 + MTP sidecar + mmproj）。`models-dir` 里任何额外 GGUF 都会被注册成独立模型 |
 
 ⚠️ **`kv-unified = 1` 会触发** `Flash Attention over K/V rows not supported, set to disabled` 警告（gfx1151 上无收益），生产固定 0。
@@ -94,13 +94,13 @@ TG 随上下文衰减 18.35（0–20K）→ 11.90（200K+），约 −35%，属 
 
 | 项 | 值 |
 |---|---|
-| 模型 | `Qwen4-35B-A3B-UD-Q8_K_XL`，MoE 35B 总参 / 每 token 激活 3B，原生 1M 上下文 |
+| 模型 | `Qwen4-35B-A3B-BF16`，MoE 35B 总参 / 每 token 激活 3B，512K 上下文（Q8 档已下线） |
 | 权重 | 双分片（主体+MTP + n-gram 表），`load-mode mmap` + `lazy-mode on` + `override-tensor per_layer_token_embd=CPU` |
 | ctx / 预算 | **1048576（原生 1M）** / `reasoning-budget 262144` |
 | 草稿 | `draft-mtp` + n-max 2（内置 MTP 头，无 sidecar） |
-| 实测 | TG 中位 28.47 / PP 231.41 / MTP 67.5% / 峰值 ctx 165K，长上下文衰减 −29% |
+| 实测 | TG 28.2（0–50K）→13.8（448K），衰减 −51%；327 任务零截断；MTP 0.69–0.77 稳定 |
 
-模型 id 严格校验：preset 段名 = `/v1/models` 返回的 `id`，27B 传 `Qwen3.8-27B-UD-Q8_K_XL`，35B 传带分片后缀的 `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002`，传错报 `model_not_found`。
+模型 id 严格校验：preset 段名 = `/v1/models` 返回的 `id`，27B 传 `Qwen3.8-27B-UD-Q8_K_XL`，35B 传 `Qwen4-35B-A3B-BF16`（短别名）或段名 `Qwen4-35B-A3B-BF16-00001-of-00003`，传错报 `model_not_found`。
 
 ## 3. 采样与思考模式（模型配置）
 
@@ -152,7 +152,7 @@ unit 为 **user** 级（装到 `~/.config/systemd/user/`），脚本装到 `~/sc
 
 | 文件 | 部署位置 | 用途 |
 |------|---------|------|
-| `llama-router.service` / `llama-router.sh` / `router-preset.ini` | `~/.config/systemd/user/` / `~/scripts/` / `~/models/llamacpp/` | 27B Q8 + 35B MoE 后端 |
+| `llama-router.service` / `llama-router.sh` / `router-preset.ini` | `~/.config/systemd/user/` / `~/scripts/` / `~/models/llamacpp/` | 27B Q8 + 35B BF16 后端 |
 | `rocm-wait-devices.sh` | `~/scripts/` | 服务 ExecStartPre：开机后 `/dev/kfd`、`/dev/dri/renderD*` 由 udev 延迟数秒创建，user 级 systemd 不支持 device unit，显式轮询兜底 |
 
 ```bash
@@ -163,7 +163,7 @@ curl -s http://127.0.0.1:8080/v1/models    # 401 = 活着
 
 ⚠️ 生产上 `llama-router.service` 不一定常驻 enabled/active：切换脚本 `qie_ai` 决定四个服务（llama-router / strata-hy4 / strata-inkling / comfyui）中哪个在跑，同一时刻最多一个。日志在 `~/logs/llama/router.log*`（daily 轮转，**时间戳是进程相对时间**）。
 
-模型权重不入库（体积原因）：27B UD-Q8_K_XL 从 ModelScope / hf-mirror.com 获取，另需 mmproj（F16）与 MTP Q4_0 草稿文件；35B 为双分片 + mmproj F16。
+模型权重不入库（体积原因）：27B UD-Q8_K_XL 从 ModelScope / hf-mirror.com 获取，另需 mmproj（BF16）与 MTP Q4_0 草稿文件；35B 为 BF16 三分片 + mmproj BF16。
 
 ---
 
@@ -174,4 +174,4 @@ curl -s http://127.0.0.1:8080/v1/models    # 401 = 活着
 
 ---
 
-*硬件：AMD Ryzen AI Max+ 395 · 128 GB 统一内存（GTT 124G）· ROCm 7.14 · llama.cpp v1.1.1 + Qwen3.8-27B UD-Q8_K_XL / Qwen4-35B-A3B UD-Q8_K_XL*
+*硬件：AMD Ryzen AI Max+ 395 · 128 GB 统一内存（GTT 124G）· ROCm 7.14 · llama.cpp v1.1.1 + Qwen3.8-27B UD-Q8_K_XL（mmproj BF16）/ Qwen4-35B-A3B BF16*
