@@ -28,7 +28,7 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
   `amd_iommu=off amdgpu.gttsize=126976 processor.max_cstate=1 ttm.pages_limit=32505856 ttm.page_pool_size=32505856 amdgpu.no_system_mem_limit=1`
 - **ROCm 7.14**（`/opt/rocm/core-7.14`）
 
-⚠️ **`ttm.pages_limit` 必须与 `amdgpu.gttsize` 对齐**（页数 = GiB × 262144）：对齐前 pages_limit=112G 曾卡住 gttsize 的 8 GiB——对齐后 27B 才能落位。
+⚠️ **`ttm.pages_limit` 必须与 `amdgpu.gttsize` 对齐**（页数 = GiB × 262144）：pages_limit 与 GTT 不一致会卡住 GTT，令 27B 无法落位；上面参数已是配平值。
 
 ---
 
@@ -143,7 +143,7 @@ cmake --build build-hip714-v1.1.1 -j16
 - ⚠️ **不要**下载 tarball 覆盖工作区再造本地 commit：commit sha 会与官方分叉并嵌进版本串。切换源码后**必须重新 cmake configure** 再增量编译。
 - ⚠️ `LLAMA_BUILD_IS_DEV` 默认 ON → 版本串带 `-dev`；判版本看 `llama-server --version`。
 - ⚠️ **删/换构建目录前必须先重启服务**（运行中进程靠 inode 存活，下一次 spawn 必败）。
-- 以最新 release tag 为准，不追 main；编到版本化目录名；改 preset 前先看 release notes（v0.4.1 曾把 `mlock=1` 改成 `load-mode` 导致重启循环）。
+- 以最新 release tag 为准，不追 main；编到版本化目录名；改 preset 前先看 release notes（`mlock=1` 与 `load-mode` 的语义变更会导致重启循环，按当前版本的 release notes 取值）。
 - 运行时 env：`ROCBLAS_USE_HIPBLASLT=1`，`LD_LIBRARY_PATH` 含 `/opt/rocm/core-7.14/lib` 与构建 `bin/` 目录（启动脚本已带）。
 
 ## 5. 服务安装与文件清单
