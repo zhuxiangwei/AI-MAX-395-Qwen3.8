@@ -95,9 +95,9 @@ TG 随上下文衰减 18.35（0–20K）→ 11.90（200K+），约 −35%，属 
 | 项 | 值 |
 |---|---|
 | 模型 | `Qwen4-35B-A3B-BF16`，MoE 35B 总参 / 每 token 激活 3B，512K 上下文（Q8 档已下线） |
-| 权重 | 双分片（主体+MTP + n-gram 表），`load-mode mmap` + `lazy-mode on` + `override-tensor per_layer_token_embd=CPU` |
-| ctx / 预算 | **1048576（原生 1M）** / `reasoning-budget 262144` |
-| 草稿 | `draft-mtp` + n-max 2（内置 MTP 头，无 sidecar） |
+| 权重 | 三分片（第三片含 engram 表）+ 独立 MTP 3.6 G，`load-mode none` + `lazy-mode on` + `override-tensor per_layer_token_embd=CPU` |
+| ctx / 预算 | **524288（512K，本机限用）** / `reasoning-budget 262144` |
+| 草稿 | `draft-mtp` + n-max 2 + 独立 MTP sidecar 3.6 G |
 | 实测 | TG 28.2（0–50K）→13.8（448K），衰减 −51%；327 任务零截断；MTP 0.69–0.77 稳定 |
 
 模型 id 严格校验：preset 段名 = `/v1/models` 返回的 `id`，27B 传 `Qwen3.8-27B-UD-Q8_K_XL`，35B 传 `Qwen4-35B-A3B-BF16`（短别名）或段名 `Qwen4-35B-A3B-BF16-00001-of-00003`，传错报 `model_not_found`。
@@ -110,8 +110,8 @@ TG 随上下文衰减 18.35（0–20K）→ 11.90（200K+），约 −35%，属 
 
 - `reasoning = on` 注入 `enable_thinking`；`reasoning_effort` 仅 Qwen3.8 模板原生支持（xhigh/medium/low，默认 xhigh）；Strata 侧把 `none` 映射为 `enable_thinking=false`。
 - ⚠️ **preserve 变量名陷阱**：llama.cpp 的 `--reasoning-preserve` 注入 `preserve_reasoning`，但 Qwen 模板读 **`preserve_thinking`** → 必须用 `--chat-template-kwargs {"preserve_thinking": true}`。
-- **别关 `preserve_thinking`**：关掉会让 xhigh 退化成 medium 的表现且更费 token，同时破坏前缀缓存。切 effort 会改 system prompt 开头 → 整条 prefix cache 失效。27B 主力编程任务维持 `xhigh`。
-- **模型命名：无别名，传全名**。`router-preset.ini` 不配 `alias`，`/v1/models` 返回的 `id` = preset 段名。llama.cpp 侧严格校验模型名。
+- **别关 `preserve_thinking`**：关掉会让 xhigh 退化成 medium 的表现且更费 token，同时破坏前缀缓存。切 effort 会改 system prompt 开头 → 整条 prefix cache 失效。27B 维持 `xhigh`。
+- **模型命名**：27B 无别名，传 `Qwen3.8-27B-UD-Q8_K_XL`；35B 除段名外配有短别名 `Qwen4-35B-A3B-BF16`（返回 id 仍为段名，见 §2.4）。`/v1/models` 返回的 `id` = preset 段名，llama.cpp 侧严格校验。
 
 ---
 
