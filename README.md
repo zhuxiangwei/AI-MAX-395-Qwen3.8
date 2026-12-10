@@ -40,7 +40,7 @@ AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.
 |---|---|
 | 模型 | `Qwen3.8-27B-UD-Q8_K_XL`（30 G）Dense 27B，原生 VLM + Thinking |
 | 引擎 | llama.cpp **v1.1.1**（`build-hip714-v1.1.1`）+ ROCm 7.14 |
-| 服务 | `llama-router.service` → `llama-router.sh`（router `--host 0.0.0.0` :8080，`--models-max 1`），模型参数在 `router-preset.ini`；内网 `http://192.168.3.123:8080/v1` 与公网 `https://dashenzhiyan.com/v1` 双入口 |
+| 服务 | `llama-router.service` → `llama-router.sh`（router `--host 0.0.0.0` :8080，`--models-max 1`），模型参数在 `router-preset.ini`；内网 `http://192.168.x.x:8080/v1` 与公网 `https://dashenzhiyan.com/v1` 双入口 |
 | MTP sidecar | `spec-type = draft-mtp` + `mtp-Qwen3.8-27B-Q4_0.gguf`（1.3 G）+ `spec-draft-n-max 3` + `spec-draft-ngl 99` |
 | ctx / 预算 | **262144** / `reasoning-budget 32768`（防思考跑飞；llama.cpp 默认 -1 无限制），`reasoning-effort xhigh` |
 | KV cache | `cache-ram = 0` + `cache-idle-slots = 0` + `kv-unified = 0` + `slot-prompt-similarity 0.8` + `parallel 1` + `flash-attn = auto`。**会话内前缀复用走 slot 内 KV，不依赖 cache-ram** |
@@ -159,7 +159,7 @@ unit 为 **user** 级（装到 `~/.config/systemd/user/`），脚本装到 `~/sc
 systemctl --user daemon-reload
 systemctl --user start llama-router.service
 curl -s http://127.0.0.1:8080/v1/models                  # 本机：401 = 活着
-curl -s http://192.168.3.123:8080/v1/models             # 局域网：401 = 活着
+curl -s http://192.168.x.x:8080/v1/models             # 局域网：401 = 活着
 curl -s https://dashenzhiyan.com/v1/models              # 公网隧道：401 = 活着
 ```
 
