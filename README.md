@@ -2,9 +2,9 @@
 
 AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.8-27B-UD-Q8_K_XL 推理底座**（llama.cpp v1.2.0，原生 VLM + Thinking）。与同 router 的 [Qwen4-35B-A3B](https://github.com/zhuxiangwei/AI-MAX-395-Qwen4-35B-A3B) BF16 档按需加载其一（`--models-max 1`）。姊妹仓库：主仓 [AI-MAX-395](https://github.com/zhuxiangwei/AI-MAX-395)、[Inkling2mini](https://github.com/zhuxiangwei/AI-MAX-395-Inkling2mini)、[Mistral-5-Nano](https://github.com/zhuxiangwei/AI-MAX-395-Mistral-5-Nano)、[Muse-Glimmer-1.5-30B](https://github.com/zhuxiangwei/AI-MAX-395-Muse-Glimmer-1.5-30B)、[Hy4.1-flash](https://github.com/zhuxiangwei/AI-MAX-395-Hy4.1-flash)、[MiniMax-H3](https://github.com/zhuxiangwei/AI-MAX-395-MiniMax-H3)。
 
-仓库内容：**部署终态、模型参数、实测性能基线、构建/安装要点**。生产 preset 与启动脚本真源在推理机（`~/models/llamacpp/router-preset.ini`、`~/scripts/llama-router.sh`），`router-preset.ini` 含本段与 Qwen4-BF16 段；本仓库仅保留脱敏副本。
+仓库内容：**部署终态、模型参数、实测性能基线、构建/安装要点与脱敏配置副本**。生产 preset 与启动脚本真源在推理机（`~/models/llamacpp/router-preset.ini`、`~/scripts/llama-router.sh`），`router-preset.ini` 含本段与 Qwen4-BF16 段；本仓库保留脱敏副本。
 
-> ⚠️ 本 README 已按 2026-12-27 状态重写（llama.cpp **v1.2.0** / `build-hip714-1.2.0`、budget **65536**、`cache-ram 32768` + `cache-idle-slots 1`）。仓库内随附的 `router-preset.ini` 与 `llama-router.sh` 仍是较早的 **v1.1.1** 副本（旧 `cache-ram 0` / budget 32768 / 含旧 Q8 llama.cpp 段），**不要直接套用于当前部署**，请以本文参数和推理机文件为准。
+> 2026-12-27 已同步：`router-preset.ini`（27B + Qwen4-BF16 两段，llama.cpp **v1.2.0** / budget **65536** / `cache-ram 32768` + `cache-idle-slots 1`）与 `llama-router.sh`（BINDIR `build-hip714-1.2.0`，`LLAMA_API_KEY` 环境变量注入）均已更新为当前副本；路径占位 `/home/user`，无真实凭据。
 
 **占位符约定**：
 
@@ -123,7 +123,7 @@ cmake --build build-hip714-1.2.0 -j16
 |------|---------|------|
 | `llama-router.service` | `~/.config/systemd/user/llama-router.service` | user 级服务 unit；`LimitMEMLOCK=infinity`，`Restart=on-failure` |
 | `llama-router.sh` | `~/scripts/llama-router.sh` | 启动 `llama-server`（router 模式，`--models-dir ~/models/llamacpp`，`--models-max 1`）；当前生产 `BINDIR=~/llama.cpp/build-hip714-1.2.0/bin`、`APIKEY` 从环境变量 `LLAMA_API_KEY` 注入 |
-| `router-preset.ini` | `~/models/llamacpp/router-preset.ini` | 2 段：本 27B 段 + `Qwen4-35B-A3B-BF16-00001-of-00003` 段；⚠️ 仓库副本为旧版 |
+| `router-preset.ini` | `~/models/llamacpp/router-preset.ini` | 2 段：本 27B 段 + `Qwen4-35B-A3B-BF16-00001-of-00003` 段（已同步为 v1.2.0 当前值，脱敏副本） |
 | `rocm-wait-devices.sh` | `~/scripts/rocm-wait-devices.sh` | ExecStartPre：等待 `/dev/kfd`、`/dev/dri/renderD*` |
 
 ```bash
