@@ -1,179 +1,138 @@
-# AI-MAX-395-Qwen3.8 — Qwen3.8 本地推理部署工程
+# AI-MAX-395-Qwen3.8 — Qwen3.8-27B Q8 本地推理部署工程
 
-AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.8-27B Q8 推理底座**（llama.cpp 同机还常驻 Qwen4-35B-A3B，见 §2.4；长上下文 Hy4-Flash 见姊妹仓库 [AI-MAX-395-Hy4-flash](https://github.com/zhuxiangwei/AI-MAX-395-Hy4-flash)）：
+AMD Ryzen AI Max+ 395（Strix Halo）128 GB 统一内存推理机上的 **Qwen3.8-27B-UD-Q8_K_XL 推理底座**（llama.cpp v1.2.0，原生 VLM + Thinking）。与同 router 的 [Qwen4-35B-A3B](https://github.com/zhuxiangwei/AI-MAX-395-Qwen4-35B-A3B) BF16 档按需加载其一（`--models-max 1`）。姊妹仓库：主仓 [AI-MAX-395](https://github.com/zhuxiangwei/AI-MAX-395)、[Inkling2mini](https://github.com/zhuxiangwei/AI-MAX-395-Inkling2mini)、[Mistral-5-Nano](https://github.com/zhuxiangwei/AI-MAX-395-Mistral-5-Nano)、[Muse-Glimmer-1.5-30B](https://github.com/zhuxiangwei/AI-MAX-395-Muse-Glimmer-1.5-30B)、[Hy4.1-flash](https://github.com/zhuxiangwei/AI-MAX-395-Hy4.1-flash)、[MiniMax-H3](https://github.com/zhuxiangwei/AI-MAX-395-MiniMax-H3)。
 
-| 后端 | 引擎 | 模型 | 端口 |
-|------|------|------|------|
-| **Qwen3.8-27B Q8**（Dense VLM） | llama.cpp v1.1.1（`build-hip714-v1.1.1`，HIP/gfx1151） | Qwen3.8-27B-UD-Q8_K_XL（30 GB）+ MTP Q4 sidecar + mmproj BF16（889 M） | 8080 |
-| **Qwen4-35B-A3B BF16**（MoE，同引擎） | llama.cpp v1.1.1 | Qwen4-35B-A3B-BF16（三分片）+ 独立 MTP + mmproj BF16 | 8080 |
+仓库内容：**部署终态、模型参数、实测性能基线、构建/安装要点**。生产 preset 与启动脚本真源在推理机（`~/models/llamacpp/router-preset.ini`、`~/scripts/llama-router.sh`），`router-preset.ini` 含本段与 Qwen4-BF16 段；本仓库仅保留脱敏副本。
 
-仓库内容：**推理服务（systemd unit + 启动器 + 配置）、模型部署要点、实测性能基线**。视频生成线（MiniMax H3 / FastH3）见姊妹仓库 [AI-MAX-395-MiniMax-H3](https://github.com/zhuxiangwei/AI-MAX-395-MiniMax-H3)。
-
-> 已脱敏的公开副本：密钥为占位符，路径为示例。各后端与视频线共用统一内存/GTT，**互斥**，同一时刻只跑一个；切换需重启整机才能彻底归还 GTT（切换前 GTT 48.5 GiB / 可用 20.4 GiB，重启后 GTT 1.3 GiB / 可用 121.3 GiB）。
+> ⚠️ 本 README 已按 2026-12-27 状态重写（llama.cpp **v1.2.0** / `build-hip714-1.2.0`、budget **65536**、`cache-ram 32768` + `cache-idle-slots 1`）。仓库内随附的 `router-preset.ini` 与 `llama-router.sh` 仍是较早的 **v1.1.1** 副本（旧 `cache-ram 0` / budget 32768 / 含旧 Q8 llama.cpp 段），**不要直接套用于当前部署**，请以本文参数和推理机文件为准。
 
 **占位符约定**：
 
 | 占位符 | 替换为 |
 |--------|--------|
 | `/home/user` | 实际部署用户的主目录（systemd **user** unit 里也可用 `%h`） |
-| `LLAMA_API_KEY` 环境变量 | 自行生成的随机密钥，如 `export LLAMA_API_KEY=$(openssl rand -hex 16)` |
-| `CHANGE_ME_TO_A_RANDOM_SECRET` | Strata 配置里的 `api_key`，换成随机密钥 |
+| `LLAMA_API_KEY` | 自行生成的随机密钥（环境变量注入 `llama-router.sh`，勿硬编码入库） |
 
 ---
 
-## 1. 部署前提（推理底座）
+## 1. 部署前提
 
 - **APU**：AMD Ryzen AI Max+ 395 w/ Radeon 8060S（**gfx1151**），16C/32T；128 GB LPDDR5X 统一内存（CPU/GPU 共享），推理可用约 124 GB
 - **GTT 124 GB**，GRUB 内核参数：
   `amd_iommu=off amdgpu.gttsize=126976 processor.max_cstate=1 ttm.pages_limit=32505856 ttm.page_pool_size=32505856 amdgpu.no_system_mem_limit=1`
-- **ROCm 7.14**（`/opt/rocm/core-7.14`）
+- **ROCm 7.14.1**（`/opt/rocm/core-7.14`）
+- **互斥**：llamacpp / comfyui / strata inkling / mistral / glimmer / hy4 / qwen4 共 7 个 target 共用同一块统一内存/GTT，**同一时刻只跑一个**；切换走 `qie_ai llamacpp`，需**整机重启**（引导约 27 s）
 
-⚠️ **`ttm.pages_limit` 必须与 `amdgpu.gttsize` 对齐**（页数 = GiB × 262144）：pages_limit 与 GTT 不一致会卡住 GTT，令 27B 无法落位；上面参数已是配平值。
+⚠️ **`ttm.pages_limit` 必须与 `amdgpu.gttsize` 对齐**（页数 = GiB × 262144）；不一致会卡住 GTT、令 27B 无法落位。
 
 ---
 
-## 2. Qwen3.8-27B Q8 · llama.cpp
+## 2. Qwen3.8-27B-UD-Q8_K_XL · llama.cpp v1.2.0
 
 ### 2.1 部署终态
 
 | 项 | 值 |
 |---|---|
-| 模型 | `Qwen3.8-27B-UD-Q8_K_XL`（30 G）Dense 27B，原生 VLM + Thinking |
-| 引擎 | llama.cpp **v1.1.1**（`build-hip714-v1.1.1`）+ ROCm 7.14 |
-| 服务 | `llama-router.service` → `llama-router.sh`（router `--host 0.0.0.0` :8080，`--models-max 1`），模型参数在 `router-preset.ini`；内网 `http://192.168.x.x:8080/v1` 与公网 `https://lezhongyou.com/v1` 双入口 |
-| MTP sidecar | `spec-type = draft-mtp` + `mtp-Qwen3.8-27B-Q4_0.gguf`（1.3 G）+ `spec-draft-n-max 3` + `spec-draft-ngl 99` |
-| ctx / 预算 | **262144** / `reasoning-budget 32768`（防思考跑飞；llama.cpp 默认 -1 无限制），`reasoning-effort xhigh` |
-| KV cache | `cache-ram = 0` + `cache-idle-slots = 0` + `kv-unified = 0` + `slot-prompt-similarity 0.8` + `parallel 1` + `flash-attn = auto`。**会话内前缀复用走 slot 内 KV，不依赖 cache-ram** |
-| 采样 | temp 1.0 / top_p 0.95 / top_k 20 / min_p 0 / presence-penalty 0.0（官方推荐值） |
-| 思考 | reasoning on / effort **xhigh** · `chat-template-kwargs {"preserve_thinking":true}` |
-| 视觉 | ✅ 图片 + 视频；`mmproj-Qwen3.8-27B-BF16.gguf`（889 M，来自 `unsloth/Qwen3.8-27B-GGUF`），preset 显式 `mmproj` 行 |
-| 目录 | `~/models/` 下**按引擎分目录**：GGUF 全平铺在 `~/models/llamacpp/`（主权重 + MTP sidecar + mmproj）。`models-dir` 里任何额外 GGUF 都会被注册成独立模型 |
+| 模型 id | `Qwen3.8-27B-UD-Q8_K_XL`（模型 id = preset 段名，传错报 `model_not_found`） |
+| 权重 | `Qwen3.8-27B-UD-Q8_K_XL` **30 G**，Dense 27B，原生 VLM + Thinking |
+| 引擎 | llama.cpp **v1.2.0**（`build-hip714-1.2.0`）+ ROCm 7.14.1 |
+| 服务 / 切换 | `llama-router.service` → `llama-router.sh`（与 Qwen4-BF16 共用 router，`--models-max 1`，按需加载其一），`0.0.0.0:8080`；`qie_ai llamacpp` |
+| ctx / 预算 | **262144** / `reasoning-budget 65536`（回答保底 32768；客户端 `max_tokens 98304`）；`reasoning-effort xhigh` |
+| 采样 | temp 1.0 / top_p 0.95 / top_k 20 / min_p 0 / presence-penalty 0.0（Qwen 官方 thinking 值），思考开启 |
+| 草稿 | MTP sidecar `mtp-Qwen3.8-27B-Q4_0.gguf` **1.3 G** + `spec-type draft-mtp` + `spec-draft-n-max 3` + `spec-draft-ngl 99` |
+| KV / 缓存 | `cache-ram 32768` + `cache-idle-slots 1` + `kv-unified 0` + `slot-prompt-similarity 0.8` + `parallel 1` + `flash-attn auto`；`chat-template-kwargs {"preserve_thinking": true}` |
+| 视觉 | ✅ 图片 + 视频；`mmproj-Qwen3.8-27B-BF16.gguf`（889 M，来源 `unsloth/Qwen3.8-27B-GGUF`），preset 显式 `mmproj` 行；视频抽帧依赖 PATH 中 ffmpeg 8.0.1 |
+| 目录 | GGUF 全平铺在 `~/models/llamacpp/`（主权重 + MTP sidecar + mmproj）；另 `drafts/` 存 DFlash2 对比权重（Q4_K_M 1.1 G + Q8_0 2.0 G） |
 
-⚠️ **`kv-unified = 1` 会触发** `Flash Attention over K/V rows not supported, set to disabled` 警告（gfx1151 上无收益），生产固定 0。
+关键约束与坑：
 
-⚠️ **`cache-ram` 保持 0**：早期把 48 GiB 主存划作 prompt cache 的做法已被证伪——真正起作用的是 llama.cpp slot 内 KV 前缀复用（`slot-prompt-similarity 0.8`），不依赖 `cache-ram`。`cache-idle-slots` 在 `cache-ram=0` 时被引擎自动禁用，显式设 0 只为消日志噪音。
+- ⚠️ **`kv-unified = 1` 会触发** `Flash Attention over K/V rows not supported, set to disabled` 警告（gfx1151 上无收益），生产固定 **0**。
+- ⚠️ **`cache-ram` 不是 0**：早期“把 48 GiB 主存划作 prompt cache”被证伪后一度关到 0，但当前生产是 **`cache-ram 32768` + `cache-idle-slots 1`**：空闲 slot 的 KV 存入 Host RAM prompt cache，会话内前缀复用仍走 slot 内 KV；LCP 前缀命中率 **93–97%**，prefill 增量 token 中位 118–458，冷读（≥5k tok）占比 3.6–12.8%，零截断零 error。
+- 图片默认编码约 376 tok；grounding/OCR 需显式传 `--image-min-tokens 1024`（在 router preset 白名单外，需走 CLI）。
+- 各服务 enabled/active 状态不固定，由 `qie_ai` 切换；`llama-router` 在 `qie_ai llamacpp` 时才会 enabled。
 
-> ⚠️ v1.1.1 用 `--no-cache-idle-slots` CLI 显式关闭；`LD_LIBRARY_PATH` 必须含 `/opt/rocm/core-7.14/lib` 与构建 `bin/`（脚本已带）。
->
-> 📝 `MTMD_VIDEO` 默认启用，视频输入（抽帧喂 mmproj）依赖 PATH 中的 ffmpeg 8.0.1；文本/图片推理不依赖。图片默认编码约 376 tok；grounding/OCR 需显式传 `--image-min-tokens 1024`（router 模式 preset 白名单外，需走 CLI）。
+### 2.2 实测性能
 
-### 2.2 实测性能（8 天生产，2,376 任务，含 MTPQ4 sidecar）
-
-| ctx 段 | n | prefill 中位 | TG 中位 | MTP 接受 |
-|---|---:|---:|---:|---:|
-| 0-32k | 100 | 293.9 | 16.60 | 0.64 |
-| 32-64k | 461 | 226.7 | 15.74 | 0.65 |
-| 64-96k | 466 | 175.8 | 14.46 | 0.63 |
-| 96-128k | 482 | 144.7 | 13.77 | 0.65 |
-| 128-160k | 526 | 122.7 | 12.80 | 0.65 |
-| 160-192k | 543 | 106.4 | 11.89 | 0.67 |
-| 192-224k | 480 | 93.4 | 11.34 | 0.65 |
-| 224-262k | 27 | 89.7 | 10.49 | 0.61 |
-
-**总量**：2,376 任务 · ctx 中位 **134,916** / 峰值 235,939 · prefill 中位 **139.3** t/s（增量中位仅 1.2k token，固定开销占比高）· **TG 中位 13.23** t/s · MTP 接受 **0.65**。TG 随 ctx 衰减 **−37%**（16.60→10.49，稠密物理极限）。
-
-### 2.3 长会话稳定性（19 小时生产，546 任务）
-
-一次连续 19 小时 15 分钟的多轮 agent 长会话（ctx 峰值 224,217，为 262144 上限的 85.5%）：
+**大样本（8 天生产，2,376 任务，含 MTP Q4 sidecar）**：
 
 | 指标 | 值 |
 |---|---|
-| 任务 / 生成 token | 546 / 498,289 |
-| TG 中位 | 14.19 t/s |
-| ctx 中位 / 峰值 | 129,026 / 224,217 |
-| draft acceptance 中位 | 0.67 |
-| LCP 前缀命中 | 541 次，相似度中位 **0.998**，<0.8 为 0 |
-| 冷读（≥5k tok） | 11 次（2%），合计 540 s prefill |
-| truncated / graph reallocs | **0 / 0** |
+| 任务 / TG 中位 | 2,376 / **13.23 t/s** |
+| ctx 中位 / 峰值 | 134,916 / 235,939 |
+| prefill 中位 | 139.3 t/s（增量中位仅 1.2K token，固定开销占比高） |
+| MTP 接受率 | **0.65** |
+| TG 衰减 | 16.60 → 10.49（**−37%**，Dense 27B 带宽极限），每档衰减见下表 |
 
-TG 随上下文衰减 18.35（0–20K）→ 11.90（200K+），约 −35%，属 KV 带宽受限的正常衰减，无断崖。
+**16K 上下文分档（12-10 起全量 460 请求 / 420,399 tokens）**：加权 TG **13.88 t/s**，prompt 中位 73,638 / 最大 222,543，首 token 响应中位 3.3 s，整请求响应中位 27.8 s，内存 52.3–58.2 GB，截断 0。
 
-### 2.4 同引擎的 Qwen4-35B-A3B（MoE 主力）
+| prompt 档 | 加权 TG | 首 token 中位 / 最大 |
+|---|---:|---|
+| 0–16K | 18.20 | 1.8 / 25 s |
+| 16–32K | 16.77 | 3.3 / 77 s |
+| 32–48K | 16.82 | 3.6 / 108 s |
+| 48–64K | 16.42 | 2.2 / 49 s |
+| 64–80K | 15.18 | 3.0 / 74 s |
+| 80–96K | 14.29 | 5.1 / 92 s |
+| 96–112K | 12.92 | 3.9 / 66 s |
+| 112–128K | 13.04 | 3.0 / 554 s |
+| 128–144K | 13.19 | 1.5 / 660 s |
+| 144–160K | 12.11 | 3.2 / 48 s |
+| 160–176K | 11.43 | 3.1 / 54 s |
+| 176–192K | 11.92 | 27.5 / 68 s |
+| 192–208K | 10.64 | 6.7 / 22 s |
+| 208–224K | 11.51 | 12.6 / 30 s |
 
-同一 `llama-router` 共用两套 preset，按需加载其一（`--models-max 1`）：
+（64K 以下 15.2–18.2，96K 后 10.6–13.2；176K 起样本 4–9 条。全档 0–16K 18.20 → 192–208K 10.64，−42%。）
 
-| 项 | 值 |
-|---|---|
-| 模型 | `Qwen4-35B-A3B-BF16`，MoE 35B 总参 / 每 token 激活 3B，512K 上下文（Q8 档已下线） |
-| 权重 | 三分片（第三片含 engram 表）+ 独立 MTP 3.6 G，`load-mode none` + `lazy-mode on` + `override-tensor per_layer_token_embd=CPU` |
-| ctx / 预算 | **524288（512K，本机限用）** / `reasoning-budget 262144` |
-| 草稿 | `draft-mtp` + n-max 2 + 独立 MTP sidecar 3.6 G |
-| 实测 | TG 28.2（0–50K）→13.8（448K），衰减 −51%；327 任务零截断；MTP 0.69–0.77 稳定 |
+**单会话 19 小时 15 分钟（546 任务 / 498,289 tokens）**：ctx 峰值 224,217（262144 的 85.5%），TG 中位 14.19，ctx 中位 129,026，draft acceptance 0.67，LCP 命中 541 次、相似度中位 **0.998**，冷读（≥5k tok）11 次（2%）共 540 s prefill，truncated / graph reallocs **0 / 0**。TG 随上下文 18.35（0–20K）→ 11.90（200K+），约 −35%。
 
-模型 id 严格校验：preset 段名 = `/v1/models` 返回的 `id`，27B 传 `Qwen3.8-27B-UD-Q8_K_XL`，35B 传 `Qwen4-35B-A3B-BF16`（短别名）或段名 `Qwen4-35B-A3B-BF16-00001-of-00003`，传错报 `model_not_found`。
+**单轮长文档（同一 213,373 字符文件，冷启动）**：实际 prompt 121,209，PP **235.1 t/s** / TTFT **515.9 s** / TG **13.1**。
 
-## 3. 采样与思考模式（模型配置）
-
-| 模型 | 官方思考模式采样 |
-|------|------------------|
-| Qwen3.8-27B | `temp=1.0 / top_p=0.95 / top_k=20 / min_p=0 / pp=0.0` |
-
-- `reasoning = on` 注入 `enable_thinking`；`reasoning_effort` 仅 Qwen3.8 模板原生支持（xhigh/medium/low，默认 xhigh）；Strata 侧把 `none` 映射为 `enable_thinking=false`。
-- ⚠️ **preserve 变量名陷阱**：llama.cpp 的 `--reasoning-preserve` 注入 `preserve_reasoning`，但 Qwen 模板读 **`preserve_thinking`** → 必须用 `--chat-template-kwargs {"preserve_thinking": true}`。
-- **别关 `preserve_thinking`**：关掉会让 xhigh 退化成 medium 的表现且更费 token，同时破坏前缀缓存。切 effort 会改 system prompt 开头 → 整条 prefix cache 失效。27B 维持 `xhigh`。
-- **模型命名**：27B 无别名，传 `Qwen3.8-27B-UD-Q8_K_XL`；35B 除段名外配有短别名 `Qwen4-35B-A3B-BF16`（返回 id 仍为段名，见 §2.4）。`/v1/models` 返回的 `id` = preset 段名，llama.cpp 侧严格校验。
+**选型定位**：视觉/控制基线；上下文内前缀复用极高（LCP 0.998），适合长多轮但吞吐较低；长文档冷读不如 Inkling、高上下文大窗口不如 Qwen4（1M）。旧 `cache-ram 0` 口径已作废；2,376 任务 / 13.23 t/s 为沿用的大样本统计，v1.2.0 升级后的完整生产基线待补。
 
 ---
 
-## 4. 引擎构建（ROCm / gfx1151）
-
-### 4.1 llama.cpp
-
-Vulkan vs ROCm 对比（27B Dense 长上下文）：192K 总耗时 Vulkan 116 分钟 vs **ROCm 28 分钟（4.1×）**，短上下文 prefill ROCm 快 1.2-1.8× ⇒ 只维护 HIP 构建。
-
-**升级流程（固定）：先 pull 到官方主线，再 checkout 到 release tag，最后才编译。**
+## 3. 构建与升级（v1.2.0）
 
 ```bash
 cd ~/llama.cpp
-git -c http.version=HTTP/1.1 pull --ff-only --depth=1
-git -c http.version=HTTP/1.1 fetch --depth=1 origin tag v1.1.1
-git checkout --detach v1.1.1
+git reset --hard
+git -c http.version=HTTP/1.1 fetch --depth=1 origin tag v1.2.0
+git checkout --detach v1.2.0
 
 export ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm
-cmake -B build-hip714-v1.1.1 -G Ninja \
+cmake -B build-hip714-1.2.0 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON \
   -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_RPC=OFF \
   -DGPU_TARGETS=gfx1151 \
   -DGGML_HIP_GRAPHS=ON -DGGML_HIP_MMQ_MFMA=ON -DGGML_HIP_NO_VMM=ON \
   -DGGML_HIP_RCCL=OFF -DGGML_HIP_EXPORT_METRICS=OFF \
   -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_IS_DEV=OFF
-cmake --build build-hip714-v1.1.1 -j16
+cmake --build build-hip714-1.2.0 -j16
 ```
 
-- ⚠️ **不要**下载 tarball 覆盖工作区再造本地 commit：commit sha 会与官方分叉并嵌进版本串。切换源码后**必须重新 cmake configure** 再增量编译。
-- ⚠️ `LLAMA_BUILD_IS_DEV` 默认 ON → 版本串带 `-dev`；判版本看 `llama-server --version`。
-- ⚠️ **删/换构建目录前必须先重启服务**（运行中进程靠 inode 存活，下一次 spawn 必败）。
-- 以最新 release tag 为准，不追 main；编到版本化目录名；改 preset 前先看 release notes（`mlock=1` 与 `load-mode` 的语义变更会导致重启循环，按当前版本的 release notes 取值）。
-- 运行时 env：`ROCBLAS_USE_HIPBLASLT=1`，`LD_LIBRARY_PATH` 含 `/opt/rocm/core-7.14/lib` 与构建 `bin/` 目录（启动脚本已带）。
+- 升级流程固定：pull 主线 → checkout release tag → **切换源码后重新 cmake configure** → 独立目录编译；不要下载 tarball 覆盖工作区伪造 commit sha。
+- ⚠️ 删/换构建目录前必须先重启服务（运行中进程靠 inode 存活，下一次 spawn 必败）。
+- 运行时 env：`ROCBLAS_USE_HIPBLASLT=1`，`LD_LIBRARY_PATH` 含 `/opt/rocm/core-7.14/lib` 与构建 `bin/`。
 
-## 5. 服务安装与文件清单
+---
 
-unit 为 **user** 级（装到 `~/.config/systemd/user/`），脚本装到 `~/scripts/`，preset 在 `~/models/llamacpp/`：
+## 4. 安装与文件清单
 
 | 文件 | 部署位置 | 用途 |
 |------|---------|------|
-| `llama-router.service` / `llama-router.sh` / `router-preset.ini` | `~/.config/systemd/user/` / `~/scripts/` / `~/models/llamacpp/` | 27B Q8 + 35B BF16 后端 |
-| `rocm-wait-devices.sh` | `~/scripts/` | 服务 ExecStartPre：开机后 `/dev/kfd`、`/dev/dri/renderD*` 由 udev 延迟数秒创建，user 级 systemd 不支持 device unit，显式轮询兜底 |
+| `llama-router.service` | `~/.config/systemd/user/llama-router.service` | user 级服务 unit；`LimitMEMLOCK=infinity`，`Restart=on-failure` |
+| `llama-router.sh` | `~/scripts/llama-router.sh` | 启动 `llama-server`（router 模式，`--models-dir ~/models/llamacpp`，`--models-max 1`）；当前生产 `BINDIR=~/llama.cpp/build-hip714-1.2.0/bin`、`APIKEY` 从环境变量 `LLAMA_API_KEY` 注入 |
+| `router-preset.ini` | `~/models/llamacpp/router-preset.ini` | 2 段：本 27B 段 + `Qwen4-35B-A3B-BF16-00001-of-00003` 段；⚠️ 仓库副本为旧版 |
+| `rocm-wait-devices.sh` | `~/scripts/rocm-wait-devices.sh` | ExecStartPre：等待 `/dev/kfd`、`/dev/dri/renderD*` |
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user start llama-router.service
-curl -s http://127.0.0.1:8080/v1/models                  # 本机：401 = 活着
-curl -s http://192.168.x.x:8080/v1/models             # 局域网：401 = 活着
-curl -s https://lezhongyou.com/v1/models              # 公网隧道：401 = 活着
+# 推荐：在 WSL 用 qie_ai llamacpp 切换（改自启 + 重启）；不要直接 restart 抢占
+curl -s http://127.0.0.1:8080/v1/models    # 401 = 活着
 ```
 
-⚠️ 生产上 `llama-router.service` 不一定常驻 enabled/active：切换脚本 `qie_ai` 决定四个服务（llama-router / strata-hy4 / strata-inkling / comfyui）中哪个在跑，同一时刻最多一个。日志在 `~/logs/llama/router.log*`（daily 轮转，**时间戳是进程相对时间**）。
-
-模型权重不入库（体积原因）：27B UD-Q8_K_XL 从 ModelScope / hf-mirror.com 获取，另需 mmproj（BF16）与 MTP Q4_0 草稿文件；35B 为 BF16 三分片 + mmproj BF16。
+客户端模型名 `Qwen3.8-27B-UD-Q8_K_XL`（或 `lan-llm/Qwen3.8-27B-UD-Q8_K_XL`）；切换后同 router 的 Qwen4-BF16 需换模型名，传错报 `model_not_found`。日志：`~/logs/llama/router.log`。
 
 ---
 
-## 6. 已知问题
-
-- **客户端读流断连**：WiFi + 公网隧道偶发拥塞时，长任务生成中客户端读流被掐断，服务端报 `http client error: Failed to read connection` 并 `stop: cancel task`。非引擎崩溃；根治手段是给推理机插网线。19 小时长会话中发生 5 次，均落在 n_gen 3500+ 的长生成中。
-- **Inkling 160K+ 冷读极慢**（Strata 侧，见姊妹仓库）：本机 convcache 磁盘缓存不可用，前缀失效后从 token 0 重读；长文档超过 130K 优先切 35B。
-
----
-
-*硬件：AMD Ryzen AI Max+ 395 · 128 GB 统一内存（GTT 124G）· ROCm 7.14 · llama.cpp v1.1.1 + Qwen3.8-27B UD-Q8_K_XL（mmproj BF16）/ Qwen4-35B-A3B BF16*
+*硬件：AMD Ryzen AI Max+ 395 · 128 GB 统一内存（GTT 124G）· ROCm 7.14.1 · llama.cpp v1.2.0（build-hip714-1.2.0）· Qwen3.8-27B-UD-Q8_K_XL @ 256K + MTP Q4_0 + mmproj BF16*
